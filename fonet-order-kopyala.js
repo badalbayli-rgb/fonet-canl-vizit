@@ -1,5 +1,5 @@
 (() => {
-  const VERSION = "v19-temiz-optimize";
+  const VERSION = "v20-stok-muadil";
   const RUN_ID = `foy-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
   const PANEL_ID = `fonet-order-kopyala-${RUN_ID}`;
   const UI_SUFFIX = `-${RUN_ID}`;
@@ -14,7 +14,8 @@
     captured: null,
     expectedCount: 0,
     selectedKeys: new Set(),
-    selectionSignature: ""
+    selectionSignature: "",
+    transferBusy: false
   };
 
   function clean(v) {
@@ -154,7 +155,7 @@
             const text = resp?.responseText || "";
             try { resolve(text ? JSON.parse(text) : {}); } catch (e) { resolve({ text }); }
           },
-          failure: (resp) => reject(new Error(`${resp?.status || "ERR"} ${String(resp?.responseText || resp?.statusText || "").slice(0, 700)}`))
+          failure: (resp) => reject(apiFailure(resp?.status, resp?.responseText || resp?.statusText))
         });
       });
     }
@@ -165,7 +166,7 @@
       body: method === "GET" || !data ? undefined : JSON.stringify(data)
     }).then(async (r) => {
       const text = await r.text();
-      if (!r.ok) throw new Error(`${r.status} ${text.slice(0, 700)}`);
+      if (!r.ok) throw apiFailure(r.status, text);
       try { return text ? JSON.parse(text) : {}; } catch (e) { return { text }; }
     });
   }
@@ -516,6 +517,7 @@
   }
 
   function captureOrderResponse(url, requestText, responseText) {
+    if (state.transferBusy) return;
     if (!/\/Stok\/EOrder\/getKayitList/i.test(String(url || ""))) return;
     let json = null;
     try { json = JSON.parse(responseText || "{}"); } catch (e) {}
@@ -567,7 +569,7 @@
   }
 
   async function fetchOrdersForBirimSevk(birimSevkId, dateText = todayText()) {
-    if (!/^\d+$/.test(String(birimSevkId || ""))) return [];
+    if (!/^\d+$/.test(String(birimSevkId || ""))) throw new Error("Hasta/sevk ID geçersiz.");
     const start = `${dateText} 00:00:00`;
     const end = `${dateText} 23:59:59`;
     const filter = [
@@ -587,7 +589,11 @@
       start: 0,
       limit: 500
     });
-    return Array.isArray(data.data) ? data.data : [];
+    checkedResult(data);
+    if (!Array.isArray(data?.data)) throw new Error("Order listesi doğrulanamadı.");
+    const total = Number(data.total ?? data.totalCount);
+    if (data.data.length >= 500 || Number.isFinite(total) && total > data.data.length) throw new Error("Order listesi eksik; aktarım yapılmadı.");
+    return data.data;
   }
 
   function namedText(v) {
@@ -685,7 +691,7 @@
       }
       const exact = [isFollow(row) ? "T" : "O", norm(orderName(row)), norm(orderDose(row)),
         norm(orderUnit(row)), norm(orderRouteText(row)), norm(orderNote(row))].join("|");
-      if (seenExact.has(exact)) return false;
+      if (!rawId && seenExact.has(exact)) return false;
       seenExact.add(exact);
       return true;
     });
@@ -855,6 +861,183 @@
     return { targetDate, unique: sourceRows, dupes: [], eorderList, alreadyExists, missing };
   }
 
+  function checkedResult(result) {
+    const exception = result?.exception || result?.data?.exception;
+    if (exception || result?.success === false || result?.OK === false) {
+      const error = new Error(clean(exception?.message || exception?.description || result.message || "FONET isteği reddetti."));
+      error.rejected = true;
+      throw error;
+    }
+    return result;
+  }
+
+  function apiFailure(status, text) {
+    try { checkedResult(JSON.parse(text)); }
+    catch(error) { if (error.rejected && ![401,403].includes(Number(status))) return error; }
+    return new Error(`${status || "ERR"} ${String(text || "").slice(0,700)}`);
+  }
+
+  function stockNumber(value) {
+    if (typeof value === "number") return Number.isFinite(value) ? value : NaN;
+    const text = clean(value);
+    // Belirsiz binlik ayırıcıları stok varmış gibi yorumlama.
+    return /^\d+(?:[.,]\d+)?$/.test(text) ? Number(text.replace(",", ".")) : NaN;
+  }
+
+  function stockId(row) {
+    return clean(idValue(row?.stok || row?.stokId || row?.malzeme || row?.malzemeId));
+  }
+
+  function ingredientKey(row = {}) {
+    const code = clean(row.sgkEtkinMaddeKodu || row.stok?.sgkEtkinMaddeKodu);
+    if (code) return "sgk:" + code;
+    const ingredients = row.etkenListesi || row.stok?.etkenListesi;
+    if (typeof ingredients === "string" && clean(ingredients)) return "etken:" + norm(ingredients);
+    return "";
+  }
+
+  function productSignature(row) {
+    const name = norm(orderName(row)).replace(/µg/g, "mcg").replace(/ıu|i\.u\./g, "iu");
+    const strengths = [...name.matchAll(/\d+(?:[.,]\d+)?\s*(?:anti[ -]?xa\s*)?(?:mcg|mg|gr|g|ml|iu|%)(?![a-z])(?:\s*\/\s*(?:ml|g|l)\b)?/g)]
+      .map(m => m[0].replace(/\s/g, "").replace(/,/g, ".")).join("|");
+    const percent = [...name.matchAll(/%\s*\d+(?:[.,]\d+)?/g)].map(m => m[0].replace(/\s/g, "").replace(/,/g, ".")).join("|");
+    const forms = [...name.matchAll(/\b(?:tablet|tableti|kapsul|ampul|flakon|enjektor|enjektoru|infuzyon|infuzyonluk|enjeksiyon|enjeksiyonluk|solusyon|solusyonu|cozelti|cozeltisi|suspansiyon|suspansiyonu|surup|damla|krem|merhem|jel|supozituvar|patch|sprey)\b/g)]
+      .map(m => m[0]).sort().join("|");
+    const release = [...name.matchAll(/\b(?:sr|xr|cr|mr|retard|uzatilmis|kontrollu|gecikmeli|enterik|gastrorezistan|lipozomal|liposomal)\b/g)].map(m => m[0]).sort().join("|");
+    return strengths || percent ? { strength:strengths + "|" + percent, form:forms, release } : null;
+  }
+
+  function exactEquivalent(source, candidate) {
+    const ingredient = ingredientKey(source);
+    const a = productSignature(source), b = productSignature(candidate);
+    const sourceRoute = clean(idValue(source.ilacKullanimSekli));
+    const candidateRoute = clean(idValue(candidate.ilacKullanimSekli));
+    if (typeof source.etkenListesi === "string" && typeof candidate.etkenListesi === "string" &&
+      norm(source.etkenListesi) && norm(candidate.etkenListesi) && norm(source.etkenListesi) !== norm(candidate.etkenListesi)) return false;
+    return Boolean(ingredient && ingredient === ingredientKey(candidate) && a && b && a.form &&
+      a.strength === b.strength && a.form === b.form && a.release === b.release &&
+      sourceRoute && sourceRoute === candidateRoute &&
+      clean(source.birimId || source.birim?.id) && clean(source.birimId || source.birim?.id) === clean(candidate.birimId || candidate.birim?.id) &&
+      stockNumber(source.birimCarpani) > 0 && stockNumber(source.birimCarpani) === stockNumber(candidate.birimCarpani));
+  }
+
+  async function readStockList(path, filter) {
+    const rows = [];
+    for (let page = 0; page < 20; page += 1) {
+      const result = checkedResult(await apiRequest(path, "GET", {filter:JSON.stringify(filter),page:page+1,start:page*100,limit:100}));
+      if (!Array.isArray(result?.data)) throw new Error("FONET stok listesi okunamadı.");
+      const batch = result.data;
+      if (batch.length && batch.some(row => rows.some(old => clean(old.stokId) === clean(row.stokId) && clean(old.depoId) === clean(row.depoId)))) {
+        throw new Error("FONET stok sayfaları tekrarlandı; stok kontrolü tamamlanamadı.");
+      }
+      rows.push(...batch);
+      const total = Number(result.total ?? result.totalCount);
+      if (!batch.length || (Number.isFinite(total) ? rows.length >= total : batch.length < 100)) return rows;
+    }
+    throw new Error("Stok listesi sınırı aşıldı; kontrol tamamlanamadı.");
+  }
+
+  async function catalogFor(ids, depot) {
+    const rows = await readStockList(`/Stok/StokMalzemeListesi/getKayitMalzemeList/8/${depot}`,
+      [{property:"stokId",value:ids.map(Number),type:"Long",operator:"IN"}]);
+    return rows.filter(x => ids.map(String).includes(clean(x.stokId)) && clean(x.depoId) === clean(depot));
+  }
+
+  function availableStock(row, required, reserved) {
+    const remaining = stockNumber(row.kalan), reserve = stockNumber(row.rezervMiktar ?? 0);
+    const key = clean(row.depoId) + ":" + clean(row.stokId);
+    return Number.isFinite(remaining) && Number.isFinite(reserve) && remaining - reserve - (reserved.get(key) || 0) >= required;
+  }
+
+  async function prepareStockTransfer(rows, sevk, targetDate) {
+    const plan = { entries:[], skipped:[], replacements:[] };
+    const reserved = new Map(), sourceCache = new Map(), equivalentCache = new Map();
+    for (const original of rows) {
+      const row = JSON.parse(JSON.stringify(original));
+      const label = orderName(row) || orderNote(row) || "Order";
+      const draft = draftFromRow(row, targetDate, sevk);
+      if (!draft) { plan.skipped.push(`${label}: order bilgileri eksik.`); continue; }
+      const sourceSevk = clean(idValue(row.birimSevk || row.birimSevkId));
+      if (sourceSevk && sourceSevk !== clean(sevk)) throw new Error("Kaynak order başka hasta/sevk kaydına ait.");
+      if (!draft.stok) { plan.entries.push({row,draft,label}); continue; }
+      try {
+        if (!refObject(row.depo || row.depoId || row.stok?.depo || row.stokDepo || row.stokDepoId)) throw new Error("Kaynak ilacın deposu belirtilmemiş; varsayılan depodan muadil seçilmedi.");
+        const depot = clean(draft.depo?.id), id = clean(draft.stok.id), cacheKey = depot + ":" + id;
+        if (!sourceCache.has(cacheKey)) sourceCache.set(cacheKey, await catalogFor([id], depot));
+        const source = sourceCache.get(cacheKey).find(x => clean(x.stokId) === id && clean(x.depoId) === depot);
+        if (!source) throw new Error("İlacın bu depodaki stok bilgisi doğrulanamadı.");
+        const amount = stockNumber(draft.miktar), multiplier = stockNumber(draft.birimCarpani);
+        if (!(amount > 0) || !(multiplier > 0)) throw new Error("İstenen miktar/birim çarpanı doğrulanamadı.");
+        const required = amount * multiplier;
+        let selected = source;
+        if (!availableStock(source, required, reserved)) {
+          if (!equivalentCache.has(cacheKey)) {
+            const native = await readStockList(`/Stok/StokMalzemeListesi/getKayitMalzemeListMuadil/8/${depot}`,
+              [{property:"id",value:Number(id),type:"Long",operator:"=",filterType:"kriterPanel"}]);
+            const ids = [...new Set(native.filter(x => clean(x.depoId) === depot && /^\d+$/.test(clean(x.stokId))).map(x => clean(x.stokId)))];
+            // Ayrıntıları da kendi stok kaydından oku; ad benzerliğinden etken üretme.
+            equivalentCache.set(cacheKey, ids.length ? await catalogFor(ids, depot) : []);
+          }
+          selected = equivalentCache.get(cacheKey).filter(x => clean(x.depoId) === depot && clean(x.stokId) !== id &&
+            exactEquivalent(source, x) && availableStock(x, required, reserved))
+            .sort((a,b) => stockNumber(b.kalan) - stockNumber(a.kalan) || Number(a.stokId) - Number(b.stokId))[0];
+          if (!selected) throw new Error("Stok yetersiz; etken, güç, form, yol ve birimi aynı stoklu muadil doğrulanamadı.");
+          draft.stok = {id:Number(selected.stokId)};
+          draft.birim = {id:Number(selected.birimId)};
+          draft.birimCarpani = stockNumber(selected.birimCarpani);
+          row.stok = {id:Number(selected.stokId),adi:selected.stokAdi};
+          row.stokAdi = selected.stokAdi;
+          row.__foyRenderedName = selected.stokAdi;
+          plan.replacements.push(`${label} → ${selected.stokAdi}`);
+        }
+        const selectedKey = depot + ":" + clean(selected.stokId);
+        reserved.set(selectedKey, (reserved.get(selectedKey) || 0) + required);
+        plan.entries.push({row,draft,label:stockId(row) !== id ? `${label} → ${orderName(row)}` : label});
+      } catch (error) { plan.skipped.push(`${label}: ${error.message}`); }
+    }
+    return plan;
+  }
+
+  function transferIdentity(row) {
+    // Ticari ad değişse bile aynı stok kimliğinin tekrarını önle.
+    return [isFollow(row) ? "T:" + clean(idValue(row.eorderTakipDirektif || row.takipDirektif)) :
+      "S:" + stockId(row) + ":H:" + clean(idValue(row.hizmetMakro || row.hizmetMakroId)),
+      norm(orderDose(row)),clean(idValue(row.ilacKullanimSekli)),norm(orderNote(row))].join("|");
+  }
+
+  function identityCounts(rows) {
+    const counts = new Map();
+    rows.forEach(row => { const key=transferIdentity(row); counts.set(key,(counts.get(key)||0)+1); });
+    return counts;
+  }
+
+  async function sendTransferEntries(entries, sevk, targetDate, initialRows) {
+    const report = {sent:[],existing:[],failed:[],uncertain:[]};
+    const existing = identityCounts(initialRows);
+    for (const entry of entries) {
+      const selectedSevk = clean(directSelectedSevkScan());
+      if (selectedSevk && selectedSevk !== clean(sevk)) { report.uncertain.push("Seçili hasta değişti; kalan aktarım durduruldu."); break; }
+      const key = transferIdentity(entry.row);
+      if ((existing.get(key)||0)>0) { existing.set(key,existing.get(key)-1); report.existing.push(entry.label); continue; }
+      let before;
+      try { before = await fetchOrdersForBirimSevk(sevk,targetDate); }
+      catch(error) { report.uncertain.push(`${entry.label}: hedef order listesi okunamadı; kalan aktarım durduruldu.`); break; }
+      const beforeCount = identityCounts(before).get(key)||0;
+      let failure = null;
+      try { checkedResult(await apiRequest("/Stok/EOrder/updateKayit","PUT",{eorderList:[entry.draft]})); }
+      catch(error) { failure = error; }
+      let after;
+      try { after=await fetchOrdersForBirimSevk(sevk,targetDate); }
+      catch(error) { report.uncertain.push(`${entry.label}: kayıt sonrası doğrulama okunamadı; tekrar gönderilmedi. Kalan aktarım durduruldu.`); break; }
+      const delta = (identityCounts(after).get(key)||0)-beforeCount;
+      if (delta===1) { report.sent.push(entry.label); continue; }
+      if (delta===0 && failure?.rejected) { report.failed.push(`${entry.label}: ${failure.message}`); continue; }
+      report.uncertain.push(`${entry.label}: kayıt sonucu belirsiz${failure ? ' ('+failure.message+')' : ''}; tekrar gönderilmedi. Kalan aktarım durduruldu.`);
+      break;
+    }
+    return report;
+  }
+
   function ui(id) {
     return document.getElementById(`${id}${UI_SUFFIX}`);
   }
@@ -969,62 +1152,51 @@
   }
 
   async function transferTomorrow() {
+    if (state.transferBusy) return;
     if (!state.rows.length) await readOrders();
-    if (!state.rows.length) return;
+    if (state.transferBusy) return;
     const chosenRows = selectedRows();
-    if (!chosenRows.length) {
-      alert("Yarına aktarılacak order seçilmedi. Aktarmak istediklerinin tikini açık bırak.");
-      return;
+    if (!chosenRows.length) { alert("Aktarılacak order seçilmedi."); return; }
+    state.transferBusy = true;
+    const panel = document.getElementById(PANEL_ID);
+    const controls = Array.from(panel?.querySelectorAll("button,input") || []);
+    controls.forEach(x => { x.disabled = true; });
+    try {
+      const sevk = clean(state.birimSevkId || directSelectedSevkScan());
+      if (!/^\d+$/.test(sevk)) throw new Error("Hasta/sevk ID doğrulanamadı. Kaynak tarihi yeniden okuyun.");
+      if (state.expectedCount && displayRows().length !== state.expectedCount) throw new Error("Kaynak order okuması eksik; aktarım yapılmadı.");
+      if (chosenRows.some(row => !isFollow(row) && !orderName(row))) throw new Error("İlaç adı okunamayan seçili order var.");
+      const {sourceDate,targetDate} = selectedDates();
+      if (sourceDate === targetDate) throw new Error("Kaynak ve hedef tarih aynı olamaz.");
+      const selectedSevk = clean(directSelectedSevkScan());
+      if (selectedSevk && selectedSevk !== sevk) throw new Error("Seçili hasta değişti. Kaynak tarihi yeniden okuyun.");
+      setStatus("Depo stoğu ve FONET muadilleri kontrol ediliyor…");
+      const before = await fetchOrdersForBirimSevk(sevk,targetDate);
+      const plan = await prepareStockTransfer(chosenRows,sevk,targetDate);
+      const preview = [
+        'Hedef: '+targetDate+' · Stok kontrolünden geçen: '+plan.entries.length+'/'+chosenRows.length,
+        ...plan.replacements.map(x => "MUADİL: " + x),
+        ...plan.skipped.map(x => "ATLANACAK: " + x)
+      ].join("\n");
+      setStatus(preview);
+      if (!plan.entries.length) { alert("Aktarılabilir order bulunamadı. Nedenleri panelde listelendi."); return; }
+      if (!confirm(preview + "\n\nListelenen muadil değişiklikleriyle TASLAK aktarım yapılsın mı? E-imza/Tedavi Uygula yapılmaz.")) return;
+      setStatus("Orderlar tek tek aktarılıyor ve hedef tarihten doğrulanıyor…");
+      const result = await sendTransferEntries(plan.entries,sevk,targetDate,before);
+      const summary = [
+        'Doğrulanan: '+result.sent.length+'/'+chosenRows.length+' · Zaten var: '+result.existing.length+' · Atlanan/reddedilen: '+(plan.skipped.length+result.failed.length),
+        ...result.sent.map(x=>"AKTARILDI: "+x),
+        ...result.existing.map(x=>"ZATEN VAR: "+x),
+        ...plan.skipped.map(x=>"ATLANDI: "+x),
+        ...result.failed.map(x=>"REDDEDİLDİ: "+x),
+        ...result.uncertain.map(x=>"KONTROL GEREKİYOR: "+x)
+      ].join("\n");
+      setStatus(summary);
+      alert(summary);
+    } finally {
+      state.transferBusy = false;
+      controls.forEach(x => { x.disabled = false; });
     }
-    if (state.expectedCount && displayRows().length !== state.expectedCount) {
-      alert(`GÜVENLİK BLOĞU: FONET ${state.expectedCount} satır gösteriyor ancak panel ${displayRows().length} satır okuyabildi. Eksik okuma varken yarına aktarım yapılmayacak.`);
-      return;
-    }
-    const unresolvedSelected = chosenRows.filter((row) => !isFollow(row) && !orderName(row));
-    if (unresolvedSelected.length) {
-      alert(`GÜVENLİK BLOĞU: Seçili ${unresolvedSelected.length} satırın ilaç/tedavi adı doğrulanamadı. Bu satırların tikini kaldırmadan aktarım yapılmayacak.`);
-      return;
-    }
-    if (!state.birimSevkId) {
-      state.birimSevkId = directSelectedSevkScan();
-    }
-    if (!state.birimSevkId) {
-      await refreshFonetQueryForCapture();
-      if (!state.birimSevkId) {
-        alert("Hasta/sevk ID alınamadı. Hasta seçiliyken önce FONET'teki Sorgula düğmesine, ardından Ekrandan Oku düğmesine basın.");
-        return;
-      }
-    }
-    const { sourceDate, targetDate } = selectedDates();
-    if (sourceDate === targetDate) {
-      alert("Kaynak ve hedef tarih aynı olamaz.");
-      return;
-    }
-    setStatus(`${targetDate} kontrol ediliyor...`);
-    const targetExistingRows = await fetchOrdersForBirimSevk(state.birimSevkId, targetDate);
-    const draft = buildDraft(chosenRows, state.birimSevkId, targetExistingRows, targetDate);
-    if (draft.missing.length) {
-      alert(`GÜVENLİK BLOĞU: Seçili ${draft.missing.length} order güvenli şekilde taslağa çevrilemedi. Hiçbir order gönderilmedi.\n\n- ${draft.missing.join("\n- ")}`);
-      return;
-    }
-    if (!draft.eorderList.length) {
-      alert(`Aktarilacak yeni order yok.\n\nYarinda zaten olan: ${draft.alreadyExists.length}` +
-        (draft.alreadyExists.length ? `\n\nYarinda zaten olan:\n- ${draft.alreadyExists.join("\n- ")}` : "") +
-        (draft.missing.length ? `\n\nEksik:\n- ${draft.missing.join("\n- ")}` : ""));
-      return;
-    }
-    const ok = confirm(`${draft.targetDate} tarihine ${draft.eorderList.length}/${chosenRows.length} SEÇİLİ satır TASLAK order aktarılsın mı?` +
-      (draft.alreadyExists.length ? `\n\nYarinda zaten var, tekrar gonderilmeyecek:\n- ${draft.alreadyExists.join("\n- ")}` : "") +
-      (draft.missing.length ? `\n\nAktarilamayacak:\n- ${draft.missing.join("\n- ")}` : "") +
-      "\n\nE-imza/Tedavi Uygula yapilmaz.");
-    if (!ok) return;
-    setStatus("FONET'e gonderiliyor...");
-    await apiRequest("/Stok/EOrder/updateKayit", "PUT", { eorderList: draft.eorderList });
-    await new Promise((resolve) => setTimeout(resolve, 800));
-    const afterRows = await fetchOrdersForBirimSevk(state.birimSevkId, draft.targetDate);
-    const report = `Gönderildi: ${draft.eorderList.length}/${chosenRows.length} seçili\nSeçim dışı bırakılan: ${Math.max(0, displayRows().length - chosenRows.length)}\nYarın zaten var diye atlanan: ${draft.alreadyExists.length}\nYarın görünen toplam: ${afterRows.length}`;
-    setStatus(report.replace(/\n/g, " | "));
-    alert(report);
   }
 
   async function copyText() {
@@ -1079,7 +1251,7 @@
         </div>
         <div id="foy-clean-list${UI_SUFFIX}" style="height:300px;overflow:auto;box-sizing:border-box;border:1px solid #cbd5e1;border-radius:8px;background:white;"></div>
         <textarea id="foy-clean-text${UI_SUFFIX}" style="display:none;"></textarea>
-        <div id="foy-clean-status${UI_SUFFIX}" style="margin-top:8px;color:#475569;font-size:12px;white-space:pre-wrap;">Hazır. Kaynak ve hedef tarihi seçin.</div>
+        <div id="foy-clean-status${UI_SUFFIX}" style="margin-top:8px;color:#475569;font-size:12px;white-space:pre-wrap;max-height:220px;overflow:auto;">Hazır. Kaynak ve hedef tarihi seçin.</div>
       </div>
     `;
     document.body.appendChild(el);
