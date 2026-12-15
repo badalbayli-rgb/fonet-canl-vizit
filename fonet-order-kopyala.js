@@ -1,5 +1,5 @@
 (() => {
-  const VERSION = "v20-stok-muadil";
+  const VERSION = "v21-etken-depo";
   const RUN_ID = `foy-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
   const PANEL_ID = `fonet-order-kopyala-${RUN_ID}`;
   const UI_SUFFIX = `-${RUN_ID}`;
@@ -15,7 +15,9 @@
     expectedCount: 0,
     selectedKeys: new Set(),
     selectionSignature: "",
-    transferBusy: false
+    transferBusy: false,
+    depots: [],
+    stockMetadata: {}
   };
 
   function clean(v) {
@@ -717,6 +719,7 @@
     state.selectionSignature = state.rows.map(selectionKey).join("\n");
     state.selectedKeys = new Set(state.rows.map(selectionKey));
     renderRows();
+    refreshDepotChoices().catch(error=>setStatus('Depo listesi: '+error.message));
   }
 
   function selectionKey(row) {
@@ -889,8 +892,6 @@
   }
 
   function ingredientKey(row = {}) {
-    const code = clean(row.sgkEtkinMaddeKodu || row.stok?.sgkEtkinMaddeKodu);
-    if (code) return "sgk:" + code;
     const ingredients = row.etkenListesi || row.stok?.etkenListesi;
     if (typeof ingredients === "string" && clean(ingredients)) return "etken:" + norm(ingredients);
     return "";
@@ -912,12 +913,16 @@
     const a = productSignature(source), b = productSignature(candidate);
     const sourceRoute = clean(idValue(source.ilacKullanimSekli));
     const candidateRoute = clean(idValue(candidate.ilacKullanimSekli));
+    const routeText = x => (norm(orderName(x)).match(/\b(?:iv|im|sc|intravenoz|intramuskuler|subkutan|oral|rektal)\b/g) || []).sort().join('|');
+    const sourceUnit = norm(source.birimAdi || source.birim?.adi);
+    const candidateUnit = norm(candidate.birimAdi || candidate.birim?.adi);
     if (typeof source.etkenListesi === "string" && typeof candidate.etkenListesi === "string" &&
       norm(source.etkenListesi) && norm(candidate.etkenListesi) && norm(source.etkenListesi) !== norm(candidate.etkenListesi)) return false;
     return Boolean(ingredient && ingredient === ingredientKey(candidate) && a && b && a.form &&
       a.strength === b.strength && a.form === b.form && a.release === b.release &&
-      sourceRoute && sourceRoute === candidateRoute &&
-      clean(source.birimId || source.birim?.id) && clean(source.birimId || source.birim?.id) === clean(candidate.birimId || candidate.birim?.id) &&
+      sourceRoute && (!candidateRoute || sourceRoute === candidateRoute) && routeText(source) === routeText(candidate) &&
+      sourceUnit && sourceUnit === candidateUnit &&
+      /^\d+$/.test(clean(candidate.birimId || candidate.birim?.id)) &&
       stockNumber(source.birimCarpani) > 0 && stockNumber(source.birimCarpani) === stockNumber(candidate.birimCarpani));
   }
 
@@ -943,14 +948,60 @@
     return rows.filter(x => ids.map(String).includes(clean(x.stokId)) && clean(x.depoId) === clean(depot));
   }
 
+  function readFonetDepotContext() {
+    const depots = new Map(); let selected = "";
+    for (const ctx of allContexts()) {
+      try {
+        const all = ctx.Ext?.ComponentManager?.all;
+        const components = Array.isArray(all?.items) ? all.items : Object.values(all?.items || {});
+        for (const cmp of components) {
+          const name = cmp.name || cmp.getName?.() || "";
+          const records = cmp.getStore?.()?.getRange?.() || [];
+          if (name === "gridlistDepoListesi") {
+            records.forEach(rec => { const d=rec.data || rec.raw || {}; if (/^\d+$/.test(clean(d.id))) depots.set(clean(d.id),{id:clean(d.id),adi:clean(d.adi || d.depoAdi)}); });
+            if (cmp.isVisible?.(true)) selected = clean(cmp.getSelectionModel?.().getSelection?.()[0]?.data?.id) || selected;
+          }
+          records.forEach(rec => { const d=Object.assign({},rec.raw||{},rec.data||{}); if (d.stokId && clean(d.etkenListesi)) state.stockMetadata[clean(d.stokId)] = d; });
+        }
+      } catch(error) { /* Açık FONET penceresinden alınamayan liste API'den okunur. */ }
+    }
+    return {depots:[...depots.values()],selected};
+  }
+
+  async function refreshDepotChoices() {
+    const select = ui("foy-depot");
+    if (!select || state.transferBusy) return;
+    const native = readFonetDepotContext(), byId = new Map(state.depots.map(d=>[clean(d.id),d]));
+    native.depots.forEach(d=>byId.set(clean(d.id),d));
+    (state.rows||[]).forEach(r=>{ const d=r.depo; if(d?.id) byId.set(clean(d.id),{id:clean(d.id),adi:clean(d.adi)||clean(d.id)}); });
+    const fillChoices=()=>{
+      const previous=select.value;
+      state.depots=[...byId.values()];
+      select.innerHTML='<option value="">Kaynak orderın deposu</option>'+state.depots.map(d=>`<option value="${escapeHtml(d.id)}">${escapeHtml(d.adi)}</option>`).join('');
+      select.value=(select.dataset.manual === '1' ? previous : native.selected || previous) || '';
+    };
+    fillChoices();
+    const sevk = clean(state.birimSevkId);
+    if (/^\d+$/.test(sevk)) {
+      try {
+      const result=checkedResult(await apiRequest('/Stok/StokUtils/getSiraliDepoList','GET',{filter:JSON.stringify([
+        {property:'orderHasta',value:1,type:'tr.com.fonet.core.common.enums.Durum',isEnum:true,operator:'='},
+        {property:'birimSevkId',value:Number(sevk),type:'Long',operator:'='}
+      ]),start:0,limit:100}));
+      if (Array.isArray(result.data)) result.data.forEach(d=>{ if(/^\d+$/.test(clean(d.id))) byId.set(clean(d.id),{id:clean(d.id),adi:clean(d.adi||d.depoAdi)}); });
+      } catch(error) { if (!byId.size) throw error; }
+    }
+    if (!state.transferBusy) fillChoices();
+  }
+
   function availableStock(row, required, reserved) {
     const remaining = stockNumber(row.kalan), reserve = stockNumber(row.rezervMiktar ?? 0);
     const key = clean(row.depoId) + ":" + clean(row.stokId);
     return Number.isFinite(remaining) && Number.isFinite(reserve) && remaining - reserve - (reserved.get(key) || 0) >= required;
   }
 
-  async function prepareStockTransfer(rows, sevk, targetDate) {
-    const plan = { entries:[], skipped:[], replacements:[] };
+  async function prepareStockTransfer(rows, sevk, targetDate, options = {}) {
+    const plan = { entries:[], skipped:[], replacements:[], depots:[], ingredients:[] };
     const reserved = new Map(), sourceCache = new Map(), equivalentCache = new Map();
     for (const original of rows) {
       const row = JSON.parse(JSON.stringify(original));
@@ -962,26 +1013,40 @@
       if (!draft.stok) { plan.entries.push({row,draft,label}); continue; }
       try {
         if (!refObject(row.depo || row.depoId || row.stok?.depo || row.stokDepo || row.stokDepoId)) throw new Error("Kaynak ilacın deposu belirtilmemiş; varsayılan depodan muadil seçilmedi.");
-        const depot = clean(draft.depo?.id), id = clean(draft.stok.id), cacheKey = depot + ":" + id;
+        const originalDepot = clean(draft.depo?.id);
+        const depot = clean(options.depotId || originalDepot), id = clean(draft.stok.id), cacheKey = depot + ":" + id;
+        draft.depo = {id:Number(depot)};
         if (!sourceCache.has(cacheKey)) sourceCache.set(cacheKey, await catalogFor([id], depot));
-        const source = sourceCache.get(cacheKey).find(x => clean(x.stokId) === id && clean(x.depoId) === depot);
-        if (!source) throw new Error("İlacın bu depodaki stok bilgisi doğrulanamadı.");
+        const targetStock = sourceCache.get(cacheKey).find(x => clean(x.stokId) === id && clean(x.depoId) === depot);
+        let source = targetStock || state.stockMetadata[id] || (ingredientKey(row) ? {...row.stok,stokAdi:orderName(row),etkenListesi:row.etkenListesi||row.stok?.etkenListesi,birimAdi:orderUnit(row),birimCarpani:row.birimCarpani} : null);
+        if (!source) {
+          const metadataDepots = [...new Set([originalDepot,...(options.depots||[]).map(d=>clean(d.id))])].filter(d=>d && d!==depot);
+          for(const metadataDepot of metadataDepots) {
+            const key=metadataDepot+':'+id;
+            if(!sourceCache.has(key)) sourceCache.set(key,await catalogFor([id],metadataDepot));
+            source=sourceCache.get(key).find(x=>clean(x.stokId)===id);
+            if(source) break;
+          }
+        }
+        if (!source) throw new Error("Kaynak ilacın Etken Listesi bilgisi bulunamadı; stok yok kabul edilmedi.");
+        source = {...source, ilacKullanimSekli:row.ilacKullanimSekli};
+        state.stockMetadata[id] = source;
+        if (clean(source.etkenListesi)) plan.ingredients.push(`${label}: ${clean(source.etkenListesi)}`);
+        if (depot!==originalDepot) plan.depots.push(`${label}: ${row.depo?.adi || originalDepot} → ${options.depotName || depot}`);
         const amount = stockNumber(draft.miktar), multiplier = stockNumber(draft.birimCarpani);
         if (!(amount > 0) || !(multiplier > 0)) throw new Error("İstenen miktar/birim çarpanı doğrulanamadı.");
         const required = amount * multiplier;
-        let selected = source;
-        if (!availableStock(source, required, reserved)) {
+        let selected = targetStock;
+        if (!selected || !availableStock(selected, required, reserved)) {
           if (!equivalentCache.has(cacheKey)) {
-            const native = await readStockList(`/Stok/StokMalzemeListesi/getKayitMalzemeListMuadil/8/${depot}`,
-              [{property:"id",value:Number(id),type:"Long",operator:"=",filterType:"kriterPanel"}]);
-            const ids = [...new Set(native.filter(x => clean(x.depoId) === depot && /^\d+$/.test(clean(x.stokId))).map(x => clean(x.stokId)))];
-            // Ayrıntıları da kendi stok kaydından oku; ad benzerliğinden etken üretme.
-            equivalentCache.set(cacheKey, ids.length ? await catalogFor(ids, depot) : []);
+            const candidates = await readStockList(`/Stok/StokMalzemeListesi/getKayitMalzemeList/8/${depot}`,
+              [{property:"etkenMaddesiFiltrelenecekStokId",value:Number(id),type:"Long",operator:"=",isEnum:false}]);
+            equivalentCache.set(cacheKey,candidates);
           }
           selected = equivalentCache.get(cacheKey).filter(x => clean(x.depoId) === depot && clean(x.stokId) !== id &&
             exactEquivalent(source, x) && availableStock(x, required, reserved))
             .sort((a,b) => stockNumber(b.kalan) - stockNumber(a.kalan) || Number(a.stokId) - Number(b.stokId))[0];
-          if (!selected) throw new Error("Stok yetersiz; etken, güç, form, yol ve birimi aynı stoklu muadil doğrulanamadı.");
+          if (!selected) throw new Error("Seçilen depoda aynı ilacın stoğu yetersiz; Etken Listesi, güç, form ve birimi eşleşen stoklu muadil bulunamadı.");
           draft.stok = {id:Number(selected.stokId)};
           draft.birim = {id:Number(selected.birimId)};
           draft.birimCarpani = stockNumber(selected.birimCarpani);
@@ -1069,7 +1134,7 @@
           const checked = state.selectedKeys.has(selectionKey(row)) ? " checked" : "";
           return `<div style="display:flex;align-items:flex-start;gap:8px;padding:5px 7px;border-bottom:1px solid #e2e8f0;line-height:1.25;">` +
             `<input class="foy-order-check" data-index="${i}" type="checkbox"${checked} style="margin-top:2px;transform:scale(1.08);">` +
-            `<span style="flex:1;font:12px Consolas,monospace;white-space:normal;word-break:break-word;">${escapeHtml(lineText(row, i))}</span>` +
+            `<span style="flex:1;font:12px Consolas,monospace;white-space:normal;word-break:break-word;">${escapeHtml(lineText(row, i))}<small style="display:block;color:#475569;">Etken: ${escapeHtml(state.stockMetadata[stockId(row)]?.etkenListesi || 'Taramada okunacak')}</small></span>` +
             `<label style="display:flex;align-items:center;gap:4px;font:11px Arial,sans-serif;font-weight:700;white-space:nowrap;">Doz:` +
               `<input class="foy-dose-input" data-index="${i}" value="${escapeHtml(orderDose(row))}" style="width:58px;border:1px solid #94a3b8;border-radius:5px;padding:4px;box-sizing:border-box;">` +
             `</label>` +
@@ -1159,7 +1224,7 @@
     if (!chosenRows.length) { alert("Aktarılacak order seçilmedi."); return; }
     state.transferBusy = true;
     const panel = document.getElementById(PANEL_ID);
-    const controls = Array.from(panel?.querySelectorAll("button,input") || []);
+    const controls = Array.from(panel?.querySelectorAll("button,input,select") || []);
     controls.forEach(x => { x.disabled = true; });
     try {
       const sevk = clean(state.birimSevkId || directSelectedSevkScan());
@@ -1172,9 +1237,17 @@
       if (selectedSevk && selectedSevk !== sevk) throw new Error("Seçili hasta değişti. Kaynak tarihi yeniden okuyun.");
       setStatus("Depo stoğu ve FONET muadilleri kontrol ediliyor…");
       const before = await fetchOrdersForBirimSevk(sevk,targetDate);
-      const plan = await prepareStockTransfer(chosenRows,sevk,targetDate);
+      const depotSelect=ui('foy-depot');
+      const depotId=clean(depotSelect?.value);
+      const depotName=state.depots.find(d=>clean(d.id)===depotId)?.adi || depotId;
+      if(depotId && !state.depots.some(d=>clean(d.id)===depotId)) throw new Error('Seçilen depo doğrulanamadı. Depo listesini yenileyin.');
+      const plan = await prepareStockTransfer(chosenRows,sevk,targetDate,{depotId,depotName,depots:state.depots});
+      renderRows();
+      Array.from(panel?.querySelectorAll("button,input,select") || []).forEach(x=>{x.disabled=true;});
       const preview = [
         'Hedef: '+targetDate+' · Stok kontrolünden geçen: '+plan.entries.length+'/'+chosenRows.length,
+        'Kontrol ve aktarım deposu: '+(depotName || 'Kaynak orderın deposu'),
+        ...plan.depots.map(x => "DEPO: " + x),
         ...plan.replacements.map(x => "MUADİL: " + x),
         ...plan.skipped.map(x => "ATLANACAK: " + x)
       ].join("\n");
@@ -1195,7 +1268,7 @@
       alert(summary);
     } finally {
       state.transferBusy = false;
-      controls.forEach(x => { x.disabled = false; });
+      Array.from(panel?.querySelectorAll("button,input,select") || []).forEach(x => { x.disabled = false; });
     }
   }
 
@@ -1245,6 +1318,12 @@
           <button id="foy-yesterday-today${UI_SUFFIX}" style="padding:6px 8px;border:1px solid #64748b;border-radius:6px;background:white;cursor:pointer;font-weight:700;">Dün → Bugün</button>
           <button id="foy-today-tomorrow${UI_SUFFIX}" style="padding:6px 8px;border:1px solid #64748b;border-radius:6px;background:white;cursor:pointer;font-weight:700;">Bugün → Yarın</button>
         </div>
+        <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;">
+          <label style="font-size:12px;font-weight:700;flex:1;">Kontrol / Aktarım deposu
+            <select id="foy-depot${UI_SUFFIX}" style="display:block;width:100%;padding:6px;border:1px solid #94a3b8;border-radius:5px;"><option value="">Kaynak orderın deposu</option></select>
+          </label>
+          <button id="foy-depot-refresh${UI_SUFFIX}" style="padding:7px;border:1px solid #94a3b8;border-radius:5px;">FONET’ten Depoyu Al</button>
+        </div>
         <div style="display:flex;justify-content:space-between;align-items:center;margin:2px 1px 6px 1px;">
           <b style="font-size:12px;">Hedef tarihe aktarılacak orderlar</b>
           <span id="foy-clean-selection${UI_SUFFIX}" style="font-size:12px;color:#475569;">Seçili: 0/0</span>
@@ -1261,6 +1340,8 @@
       setStatus(`Kaynak: ${sourceDate} → Hedef: ${targetDate}. Kaynak Tarihi Oku düğmesine basın.`);
     };
     applyDates(todayText(), addOneDay(todayText()));
+    ui('foy-depot').onchange=()=>{ui('foy-depot').dataset.manual='1';};
+    ui('foy-depot-refresh').onclick=()=>{ui('foy-depot').dataset.manual='0';refreshDepotChoices().catch(error=>setStatus('Depo listesi: '+error.message));};
     ui("foy-yesterday-today").onclick = () => applyDates(addDays(todayText(), -1), todayText());
     ui("foy-today-tomorrow").onclick = () => applyDates(todayText(), addOneDay(todayText()));
     ui("foy-clean-close").onclick = () => el.remove();
