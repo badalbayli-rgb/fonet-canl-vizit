@@ -3,7 +3,7 @@
 
   const APP_KEY = "__FONET_BULK_CLINICAL_PROCEDURE__";
   const PANEL_ID = "fonet-toplu-klinik-islem-guvenli";
-  const VERSION = "1.0.4";
+  const VERSION = "1.0.5";
   const HISTORY_FRESH_MS = 60 * 1000;
   const HOUR_MS = 60 * 60 * 1000;
   const PROCEDURES = [
@@ -215,6 +215,8 @@
       oda: [odaNo, yatakNo].filter(Boolean).join("/") || "-",
       birimSevkId,
       hastaGelisId,
+      doctorGridName: clean(recordValue(record, ["personelAdi", "doktorAdi", "doktor", "personel.kimlik.adiSoyadi", "klinik.birimSevk.personel.kimlik.adiSoyadi"])),
+      responsibleDoctor: null,
       procedures: emptyProcedureState(),
       historyCheckedAt: 0,
       checking: false,
@@ -286,7 +288,7 @@
       if (!value || typeof value !== "object" || depth > 5 || seen.has(value)) return;
       seen.add(value);
       Object.entries(value).forEach(([key, child]) => {
-        if (/zorunlu/i.test(key) && (child === true || child === 1 || child === "1")) output.push(key);
+        if (/zorunlu/i.test(key) && !/zorunluTuru$/i.test(key) && (child === true || child === 1 || child === "1")) output.push(key);
         if (child && typeof child === "object") walk(child, depth + 1);
       });
     }
@@ -403,6 +405,7 @@
       const payload = await apiGet(`/Tibbi/HastaHizmet/getHizmetList/${encodeURIComponent(patient.hastaGelisId)}/${encodeURIComponent(patient.birimSevkId)}`);
       const failure = businessFailure(payload);
       if (failure) throw new Error(failure);
+      await resolveResponsibleDoctor(patient);
       PROCEDURES.forEach((procedure) => {
         const result = inspectProcedureHistory(payload, procedure);
         const item = patient.procedures[procedure.key];
@@ -416,7 +419,7 @@
         item.selected = false;
         item.locked = true;
         item.status = "hata";
-        item.detail = `Geçmiş kontrol edilemedi: ${clean(error.message)}`;
+        item.detail = `Hasta kontrolü tamamlanamadı: ${clean(error.message)}`;
       });
       patient.historyCheckedAt = 0;
     } finally {
@@ -469,9 +472,49 @@
     return arrayRows(payload).filter((row) => row?.hastaHizmet && clean(row?.makroKodu || row?.hastaHizmet?.makro?.kodu));
   }
 
-  function prepareAddRow(row, fallbackCode) {
+  async function resolveResponsibleDoctor(patient) {
+    patient.responsibleDoctor = null;
+    const payload = await apiGet(`/Klinik/Klinik/getKayit/${encodeURIComponent(patient.birimSevkId)}`);
+    const failure = businessFailure(payload);
+    if (failure) throw new Error(`Sorumlu uzman alınamadı: ${failure}`);
+    const root = payload?.data?.data || payload?.data || {};
+    const sevk = root.klinik?.birimSevk || root.birimSevk;
+    if (!sevk || clean(sevk.id) !== clean(patient.birimSevkId)) throw new Error("Sorumlu uzman kaydı bu hastanın sevkiyle eşleşmedi.");
+    if (sevk.hastaGelis?.id != null && clean(sevk.hastaGelis.id) !== clean(patient.hastaGelisId)) throw new Error("Sorumlu uzman kaydı başka hasta gelişine ait.");
+    const personel = sevk.personel || {};
+    const id = Number(personel.id);
+    const name = clean(personel.kimlik?.adiSoyadi || personel.kimlik?.adiSoyad || personel.adiSoyadi || personel.adSoyad ||
+      [personel.kimlik?.adi,personel.kimlik?.soyadi].filter(Boolean).join(' '));
+    if (!Number.isSafeInteger(id) || id <= 0 || !name) throw new Error("Hastanın kayıtlı sorumlu uzmanı bulunamadı; işlem gönderilmedi.");
+    if (personel.durum === 0 || personel.durum === "0") throw new Error("Hastanın kayıtlı sorumlu uzmanı pasif; işlem gönderilmedi.");
+    const doctor = {id,name,sevkId:clean(sevk.id),checkedAt:Date.now()};
+    patient.responsibleDoctor = doctor;
+    return doctor;
+  }
+
+  function doctorRequirementFields(record, doctor) {
+    const seen = new WeakSet();
+    const walk = (value,depth=0) => {
+      if (!value || typeof value !== 'object' || depth > 5 || seen.has(value)) return;
+      seen.add(value);
+      Object.entries(value).forEach(([key,child])=>{
+        if (/^personelZorunluTuru$/i.test(key) && Number(child)>0 && Number(child)!==1) throw new Error("Bu işlem farklı personel türü gerektiriyor; sorumlu uzman otomatik atanamaz.");
+        if (child && typeof child === 'object') walk(child,depth+1);
+      });
+    };
+    walk(record);
+    return mandatoryFields(record).filter(key=>!doctor || !/^(?:personelZorunlu|yapanPersonelZorunlu|doktorZorunlu|uzmanZorunlu)$/i.test(key));
+  }
+
+  function prepareAddRow(row, fallbackCode, patient, doctor) {
     const hastaHizmet = row.hastaHizmet;
     if (!hastaHizmet || typeof hastaHizmet !== "object") throw new Error("FONET kontrol yanıtında hasta hizmeti oluşmadı.");
+    if (doctor) {
+      if (clean(hastaHizmet.birimSevk?.id) !== clean(patient.birimSevkId)) throw new Error("FONET kural yanıtı başka hasta sevkine ait.");
+      const returnedDoctor = clean(hastaHizmet.yapanPersonel?.id);
+      if (returnedDoctor && returnedDoctor !== clean(doctor.id)) throw new Error("FONET kural yanıtındaki uzman hastanın sorumlu uzmanıyla eşleşmiyor.");
+      hastaHizmet.yapanPersonel = {id:doctor.id};
+    }
     try { if (hastaHizmet.makro?.koduAdi != null) delete hastaHizmet.makro.koduAdi; } catch (_) {}
     try { if (hastaHizmet.makro?.hizmet?.hizmetTuru?.grubu != null) delete hastaHizmet.makro.hizmet.hizmetTuru.grubu; } catch (_) {}
     if (hastaHizmet.yapanBirim?.id != null) hastaHizmet.yapanBirim = { id: hastaHizmet.yapanBirim.id };
@@ -487,6 +530,10 @@
   }
 
   async function addProceduresForPatient(patient, procedures) {
+    const expectedDoctor = patient.responsibleDoctor;
+    const doctor = await resolveResponsibleDoctor(patient);
+    if (expectedDoctor && expectedDoctor.id !== doctor.id) throw new Error("Hastanın sorumlu uzmanı kontrol sonrasında değişmiş; listeyi yeniden kontrol edin.");
+    procedures.forEach(procedure=>doctorRequirementFields(state.catalog.get(procedure.key)?.record || {},doctor));
     const istemTarihi = fonetDateTime();
     const checkPayload = procedures.map((procedure) => ({
       makroKodu: procedure.code,
@@ -495,7 +542,7 @@
         birimSevk: { id: Number(patient.birimSevkId) || patient.birimSevkId },
         istemTarihi,
         yapanBirim: null,
-        yapanPersonel: null
+        yapanPersonel: {id:doctor.id}
       },
       engelOrani: 0
     }));
@@ -506,12 +553,12 @@
     if (!rows.length) throw new Error("FONET kural kontrolü kayıt üretmedi; işlem gönderilmedi.");
     const blocked = rows.find((row) => row.engel === true || row.engel === 1 || row.engel === "1");
     if (blocked) throw new Error(clean(blocked.mesaj || blocked.uyari || blocked.aciklama || "FONET karar destek kontrolü ek kullanıcı işlemi istiyor."));
-    const required = rows.flatMap(mandatoryFields);
+    const required = rows.flatMap(row=>doctorRequirementFields(row,doctor));
     if (required.length) throw new Error(`Ek zorunlu alan gerekiyor (${[...new Set(required)].join(", ")}); bu hasta için kayıt gönderilmedi.`);
     const prepared = procedures.map((procedure) => {
       const row = rows.find((item) => clean(item.makroKodu || item?.hastaHizmet?.makro?.kodu) === procedure.code);
       if (!row) throw new Error(`${procedure.code} FONET kural yanıtında bulunamadı.`);
-      return prepareAddRow(row, procedure.code);
+      return prepareAddRow(row, procedure.code,patient,doctor);
     });
     const added = await apiPost("/Tibbi/HastaHizmet/addHastaHizmetList", prepared);
     const addFailure = businessFailure(added);
@@ -544,7 +591,7 @@
       return;
     }
     const operationCount = plan.reduce((sum, item) => sum + item.procedures.length, 0);
-    const preview = plan.slice(0, 20).map(({ patient, procedures }) => `${patient.oda} ${patient.adSoyad}: ${procedures.map((item) => item.name).join(", ")}`).join("\n");
+    const preview = plan.slice(0, 20).map(({ patient, procedures }) => `${patient.oda} ${patient.adSoyad} · Uzman: ${patient.responsibleDoctor?.name || 'doğrulanamadı'}: ${procedures.map((item) => item.name).join(", ")}`).join("\n");
     const more = plan.length > 20 ? `\n... ve ${plan.length - 20} hasta daha` : "";
     if (!confirm(`${plan.length} hastaya toplam ${operationCount} hizmet kaydı gönderilecek.\n\n${preview}${more}\n\nBu işlemlerin bugün gerçekten uygulandığını onaylıyor musunuz?`)) return;
 
@@ -627,7 +674,7 @@
         </td>`;
       }).join("");
       return `<tr>
-        <td style="position:sticky;left:0;z-index:1;background:#fff;padding:7px;border-bottom:1px solid #e2e8f0;min-width:220px;"><b>${escapeHtml(patient.oda)} · ${escapeHtml(patient.adSoyad)}</b><div style="font-size:10px;color:${statusColor(patient.result)};">${escapeHtml(patient.resultDetail || "")}</div></td>
+        <td style="position:sticky;left:0;z-index:1;background:#fff;padding:7px;border-bottom:1px solid #e2e8f0;min-width:220px;"><b>${escapeHtml(patient.oda)} · ${escapeHtml(patient.adSoyad)}</b><div style="font-size:11px;color:#334155;">Uzman: ${escapeHtml(patient.responsibleDoctor?.name || (patient.doctorGridName ? patient.doctorGridName+' (doğrulanacak)' : 'Kontrolde alınacak'))}</div><div style="font-size:10px;color:${statusColor(patient.result)};">${escapeHtml(patient.resultDetail || "")}</div></td>
         ${procedureCells}
       </tr>`;
     }).join("");
